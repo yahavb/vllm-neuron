@@ -682,6 +682,13 @@ class MuseGlimmerForCausalLM(nn.Module):
         kw["pixel_values"] = torch.zeros(
             bucket, patch_dim, dtype=torch.float32, device=device
         )
+        # vllm-neuron 0.29 added write_block_ids to these inputs; 0.32.0.1.3.0 only adds
+        # encoder_cache_buffer, so the model supplies the (shape-only) block ids itself.
+        kw["write_block_ids"] = torch.zeros(
+            self._vision_num_blocks(bucket, encoder_neuron_config),
+            dtype=torch.int64,
+            device=device,
+        )
         return kw
 
     def embed_multimodal(
