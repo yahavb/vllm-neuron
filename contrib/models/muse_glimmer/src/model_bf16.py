@@ -32,6 +32,13 @@ import vllm_neuron.nn as neuron_nn
 from vllm_neuron.functional.merge_multimodal_embeddings import (
     _merge_multimodal_embeddings_torch,
 )
+
+try:  # vllm-neuron 0.32: the runner passes encoder_slot_mapping (0.29: encoder_block_ids + encoder_positions)
+    from vllm_neuron.functional.merge_multimodal_embeddings import (
+        get_local_encoder_slots_and_positions,
+    )
+except ImportError:
+    get_local_encoder_slots_and_positions = None
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
@@ -482,6 +489,7 @@ class MuseGlimmerTextModel(nn.Module):
         encoder_embedding_buffer=None,
         encoder_block_ids=None,
         encoder_positions=None,
+        encoder_slot_mapping=None,
     ):
         md = attn_metadata["layers.0.self_attn"]
         is_prefill = md["max_query_len"] > md["decode_token_threshold"]
@@ -494,7 +502,25 @@ class MuseGlimmerTextModel(nn.Module):
         # Image embeddings replace the placeholder positions AFTER the embedding norm, as in
         # HF MuseGlimmerModel.forward (normed embed, then masked_scatter of image features).
         # Plain-PyTorch reference of the plugin's merge (gather cache blocks, scatter by position).
+        # vllm-neuron 0.32 passes encoder_slot_mapping (one flat cache slot per position) instead of
+        # encoder_block_ids / encoder_positions; without this branch the image/video embeddings were
+        # never merged and the model answered from the raw placeholder tokens.
         if (
+            is_prefill
+            and encoder_embedding_buffer is not None
+            and encoder_slot_mapping is not None
+        ):
+            num_blocks, block_size, _ = encoder_embedding_buffer.shape
+            slots, local_pos = get_local_encoder_slots_and_positions(
+                encoder_slot_mapping,
+                h.shape[0],
+                num_blocks * block_size,
+                rank if rank is not None else 0,
+            )
+            h, _ = _merge_multimodal_embeddings_torch(
+                h, encoder_embedding_buffer, slots, local_pos
+            )
+        elif (
             is_prefill
             and encoder_embedding_buffer is not None
             and encoder_block_ids is not None
@@ -593,6 +619,7 @@ class MuseGlimmerForCausalLM(nn.Module):
         encoder_embedding_buffer=None,
         encoder_block_ids=None,
         encoder_positions=None,
+        encoder_slot_mapping=None,
         **kwargs,
     ):
         if spec_decode_metadata is not None:
@@ -617,6 +644,7 @@ class MuseGlimmerForCausalLM(nn.Module):
             encoder_embedding_buffer=encoder_embedding_buffer,
             encoder_block_ids=encoder_block_ids,
             encoder_positions=encoder_positions,
+            encoder_slot_mapping=encoder_slot_mapping,
         )
         if (
             not is_prefill
