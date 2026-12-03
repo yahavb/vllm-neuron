@@ -45,6 +45,41 @@ def _extend_neuron_model_list() -> None:
     registry.get_models = get_models
 
 
+def _pad_encoder_cache_block_count() -> None:
+    """Count one padding block per item when sizing Muse's encoder cache (vllm-neuron 0.32).
+
+    With ``encoder_cache_num_blocks`` set, vllm-neuron 0.32 raises the scheduler's encoder
+    budget to the tokens those blocks hold, through ``get_encoder_cache_blocks_needed``. For a
+    model without ``SupportsEncoderCacheLayout`` that is ``ceil(tokens / block)``, no padding.
+    Each Muse item pads its last 256-token block (a 520-token video takes 3), so the device
+    blocks ran out first and the engine died with "Encoder cache full". Muse does not take
+    ``SupportsEncoderCacheLayout``: it also turns on Qwen3-VL frame-packing request checks,
+    which reject Muse videos with a 500. The platform and the runner both call this function
+    from ``vllm_neuron.utils.mm_utils`` at call time, so wrapping it covers both.
+    """
+    try:
+        from vllm_neuron.utils import mm_utils
+    except ImportError:  # older vllm-neuron (0.29): sizes the cache without this function
+        return
+    original = getattr(mm_utils, "get_encoder_cache_blocks_needed", None)
+    if original is None or getattr(original, "_muse_glimmer", False):
+        return
+
+    def get_encoder_cache_blocks_needed(hf_config, encoder_neuron_config, encoder_cache_size):
+        blocks = original(hf_config, encoder_neuron_config, encoder_cache_size)
+        if ARCH not in (getattr(hf_config, "architectures", None) or []):
+            return blocks
+        # the smallest item (smallest bucket, in embeds) bounds how many items fit
+        merge = hf_config.vision_config.merge_size**2
+        buckets = encoder_neuron_config.num_encoder_input_buckets or [
+            encoder_neuron_config.encoder_attention_block_size
+        ]
+        return blocks + encoder_cache_size // max(1, min(buckets) // merge)
+
+    get_encoder_cache_blocks_needed._muse_glimmer = True  # type: ignore[attr-defined]
+    mm_utils.get_encoder_cache_blocks_needed = get_encoder_cache_blocks_needed
+
+
 def register() -> None:
     """Make Muse-Glimmer available to vLLM Neuron. Safe to call more than once."""
     from vllm import ModelRegistry
@@ -59,6 +94,7 @@ def register() -> None:
     finally:
         log.removeFilter(quiet)
     _extend_neuron_model_list()
+    _pad_encoder_cache_block_count()
 
 
 __all__ = ["ARCH", "register"]
