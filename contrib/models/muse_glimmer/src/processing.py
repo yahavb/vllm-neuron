@@ -155,11 +155,18 @@ class MuseGlimmerNeuronDummyInputs(vmg.MuseGlimmerDummyInputsBuilder):
 
 
 class MuseGlimmerNeuronProcessor(vmg.MuseGlimmerMultiModalProcessor):
-    def _apply_hf_processor_main(self, mm_items, hf_processor_mm_kwargs):
+    # vLLM 0.32 (vllm-neuron 0.32.0.1.3.0) calls this with hf_kwargs= (0.29: hf_processor_mm_kwargs=) and
+    # replaced _get_hf_mm_data(items) -> (data, passthrough) with _get_hf_mm_inputs(items, hf_kwargs) ->
+    # (data, hf_kwargs, passthrough); accept both.
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs=None, hf_processor_mm_kwargs=None):
+        hf_kwargs = hf_kwargs if hf_kwargs is not None else (hf_processor_mm_kwargs or {})
         valid = mm_items.select(
             {k for k, c in mm_items.get_all_counts().items() if c > 0}
         )
-        mm_data, passthrough = self._get_hf_mm_data(valid)
+        if hasattr(self, "_get_hf_mm_inputs"):
+            mm_data, _, passthrough = self._get_hf_mm_inputs(valid, hf_kwargs)
+        else:
+            mm_data, passthrough = self._get_hf_mm_data(valid)
         prompt_text = self.dummy_inputs.get_dummy_text(mm_items.get_all_counts())
         proc = self.info.get_hf_processor()
         tok = proc.tokenizer
