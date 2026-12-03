@@ -106,6 +106,33 @@ class MuseGlimmerForConditionalGeneration(nn.Module):
         )
         return math.ceil(embeds / block)
 
+    # vllm-neuron 0.32 SupportsEncoderCacheLayout: with encoder_cache_num_blocks set, the
+    # platform raises the scheduler's encoder budget to the tokens the blocks hold, through
+    # get_encoder_cache_blocks_needed. Without these hooks it assumes no padding, but each
+    # Muse item pads its last block (a 520-token video takes 3 blocks of 256), so the device
+    # blocks ran out first and the engine died with "Encoder cache full".
+
+    @classmethod
+    def get_encoder_cache_block_size(cls, hf_config, encoder_neuron_config) -> int:
+        # one attention block per cache block (the vision graph writes whole blocks)
+        return (
+            encoder_neuron_config.encoder_attention_block_size
+            // cls.get_vision_token_merge_factor(hf_config)
+        )
+
+    @classmethod
+    def get_encoder_cache_blocks_needed(
+        cls, hf_config, encoder_neuron_config, encoder_cache_size: int
+    ) -> int:
+        # every item can pad its last block by up to one block; the smallest item
+        # (smallest bucket) bounds how many items fit in the budget
+        block = cls.get_encoder_cache_block_size(hf_config, encoder_neuron_config)
+        buckets = encoder_neuron_config.num_encoder_input_buckets or [
+            encoder_neuron_config.encoder_attention_block_size
+        ]
+        min_item = max(1, min(buckets) // cls.get_vision_token_merge_factor(hf_config))
+        return math.ceil(encoder_cache_size / block) + encoder_cache_size // min_item
+
     @classmethod
     def from_configs(
         cls,
